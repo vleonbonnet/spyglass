@@ -29,7 +29,7 @@
 ;; receiver's processor time and the peak of its resident memory over
 ;; what it held before, and whether every byte arrived as sent.
 ;;
-;;   make transfer BENCH_REMOTE=core BENCH_SSH=myssh \
+;;   make transfer BENCH_REMOTE=core BENCH_SSH=ssh \
 ;;     BENCH_REMOTE_EMACS=/ucrt64/bin/emacs
 ;;
 ;; Variables, space-separated lists:

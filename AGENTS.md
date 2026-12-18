@@ -7,14 +7,14 @@ Emacs Lisp library mirroring live buffers between two Emacs instances, on one ho
 - `make test-one FILE=test/spyglass-conn-test.el` (`SELECTOR=regexp` for some of its tests): the file you change, in seconds. Use it while working.
 - `make compile lint test`: once before every commit. `compile` must stay free of warnings and `lint` (checkdoc) clean; `test` takes about 10 s, each file in a batch Emacs of its own, so no test may count on another having run. `EAT_EL`, `VTERM_EL`, `GHOSTEL_EL` and `GHOSTEL_MODULE_DIR` add the tests of real terminals.
 - `make test-gui` (about 17 s, one hidden graphical Emacs; `GUI_SELECTOR=regexp`) only when a change touches parking frames or what windows show, once before merging. `make lag-gui` only for how attempts to connect wait.
-- `make bench` for performance work, across hosts with `BENCH_REMOTE=core BENCH_SSH=myssh BENCH_REMOTE_EMACS=/ucrt64/bin/emacs`; its `exact` column must say `yes`. `make transfer` sweeps channel windows and chunks; size it to stay under `TIMEOUT`.
+- `make bench` for performance work, across hosts with `BENCH_REMOTE=core BENCH_SSH=ssh BENCH_REMOTE_EMACS=/ucrt64/bin/emacs`; its `exact` column must say `yes`. `make transfer` sweeps channel windows and chunks; size it to stay under `TIMEOUT`.
 
 ## The user's Emacs
 
 You may evaluate code in the user's running Emacs through Anvil, to inspect state or to try a change; follow `~/.emacs.d/AGENTS.md` (no buffers displayed, no prompts).
 
 - This Mac installs spyglass from this checkout. After merging to main: `(val/elpaca/update-packages 'spyglass :rebuild t)` with `emacs-eval-async`.
-- Core, the Windows host, installs it from GitHub: once main is pushed, `myssh core "/ucrt64/bin/emacsclient -f ~/.emacs.d/server/server --eval \"(val/elpaca/update-packages 'spyglass)\""`.
+- Core, the Windows host, installs it from GitHub: once main is pushed, `ssh core "/ucrt64/bin/emacsclient -f ~/.emacs.d/server/server --eval \"(val/elpaca/update-packages 'spyglass)\""`.
 - Both run in the background. The outcome, or the failure: `(list (car (gethash (val/elpaca/package-key 'spyglass) val/elpaca/stories)) (val/maintenance/failure 'update (val/elpaca/package-key 'spyglass)))`.
 
 ## Boundaries

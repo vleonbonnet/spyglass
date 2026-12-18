@@ -25,7 +25,7 @@
 ;; directory there and removed after.
 ;;
 ;;   make bench
-;;   make bench BENCH_REMOTE=core BENCH_SSH=myssh \
+;;   make bench BENCH_REMOTE=core BENCH_SSH=ssh \
 ;;     BENCH_REMOTE_EMACS=/ucrt64/bin/emacs
 ;;
 ;; Each scenario runs in both directions, the agent owning and the
