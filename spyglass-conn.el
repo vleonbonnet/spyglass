@@ -1242,14 +1242,14 @@ until it calls it, holds CONNECTION through a reference."
          transport
          (lambda (process &optional token)
            (if done
-               (when (processp process) (delete-process process))
+               (when (processp process) (spyglass--discard-process process))
              (setq done t)
              (let ((connection (spyglass--deref ref)))
                (spyglass--guard connection
                  (cond
                   ((or (spyglass-connection-closing connection)
                        (eq (spyglass-connection-state connection) 'closed))
-                   (when (processp process) (delete-process process)))
+                   (when (processp process) (spyglass--discard-process process)))
                   ((not (processp process))
                    (spyglass--report connection "Cannot connect to %s: %s"
                                      (spyglass-connection-label connection)
