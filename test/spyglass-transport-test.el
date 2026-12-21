@@ -376,6 +376,60 @@ whenever some code deletes a process."
         (should (equal (spyglass-connection-ending connection) "exited with status 255"))
         (should-not (get-buffer " *spyglass-peer-stderr*"))))))
 
+(defun spyglass-transport-test-discarded (stream sink)
+  "Wait for STREAM and SINK, its standard error, to be gone, buffer and all.
+Return non-nil if they are."
+  (spyglass-test-wait
+   (lambda ()
+     (not (or (process-live-p stream) (process-live-p sink)
+              (buffer-live-p (process-buffer sink)))))
+   3))
+
+(ert-deftest spyglass-transport-ssh-stream-after-disconnect ()
+  "A stream arriving after its connection closed goes, with its standard error."
+  (spyglass-transport-test-with-ssh (ssh)
+    (spyglass-transport-test-with ((spyglass--stderr-grace 0.3))
+      (spyglass-test-start)
+      (let* ((stream nil) (sink nil)
+             (transport (spyglass-ssh-transport "peer" :program ssh
+                                                :file spyglass-test--server-file))
+             (connection (spyglass-connect
+                          (lambda (done)
+                            (funcall transport
+                                     (lambda (process &optional token)
+                                       (setq stream process
+                                             sink (process-get process 'spyglass-stderr))
+                                       (funcall done process token))))
+                          :name "attempt")))
+        ;; Closed while the registration is read: the stream comes after.
+        (spyglass-disconnect connection)
+        (spyglass-test-wait (lambda () stream))
+        (should (processp stream))
+        (should (processp sink))
+        (should (spyglass-transport-test-discarded stream sink))
+        (should-not (spyglass-connection-process connection))))))
+
+(ert-deftest spyglass-transport-ssh-stream-given-twice ()
+  "A second stream from a transport goes, with its standard error."
+  (spyglass-transport-test-with-ssh (ssh)
+    (spyglass-transport-test-with ((spyglass--stderr-grace 0.3))
+      (let* ((stream nil) (sink nil) (held nil)
+             (connection (spyglass-connect (lambda (done)
+                                             (setq held done)
+                                             (funcall done nil "down"))
+                                           :name "attempt")))
+        (should (equal spyglass-test-errors '("Cannot connect to attempt: down")))
+        (spyglass--ssh-stream "peer" ssh nil (spyglass-transport-test-closed-port) "token"
+                              (lambda (process &optional token)
+                                (setq stream process
+                                      sink (process-get process 'spyglass-stderr))
+                                (funcall held process token)))
+        (should (processp stream))
+        (should (processp sink))
+        (should (spyglass-transport-test-discarded stream sink))
+        (should-not (spyglass-connection-process connection))
+        (should (eq (spyglass-connection-state connection) 'reconnecting))))))
+
 (ert-deftest spyglass-transport-ssh-error-held-open ()
   "A process ssh started holding its standard error open delays the failure a moment only."
   (spyglass-transport-test-with-ssh (ssh)
