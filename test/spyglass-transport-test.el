@@ -232,7 +232,16 @@ if [ -n \"$SPYGLASS_FAKE_SSH_LOG\" ]; then
   echo \"${forward:-$*}\" >> \"$SPYGLASS_FAKE_SSH_LOG\"
 fi
 if [ -n \"$forward\" ]; then
+  if [ -n \"$SPYGLASS_FAKE_SSH_FORWARD_ERROR\" ]; then
+    sleep 0.3
+    echo \"$SPYGLASS_FAKE_SSH_FORWARD_ERROR\" >&2
+    exit 255
+  fi
   exec nc \"${forward%:*}\" \"${forward##*:}\"
+fi
+if [ -n \"$SPYGLASS_FAKE_SSH_ERROR\" ]; then
+  echo \"$SPYGLASS_FAKE_SSH_ERROR\" >&2
+  exit 255
 fi
 if [ -n \"$SPYGLASS_FAKE_SSH_DELAY\" ]; then
   exec sleep \"$SPYGLASS_FAKE_SSH_DELAY\"
@@ -240,8 +249,12 @@ fi
 exec /bin/sh -c \"$*\"
 "
   "A shell script standing for ssh, for `spyglass-transport-test-with-ssh'.
-It logs each command, or port forwarded to, in SPYGLASS_FAKE_SSH_LOG,
-and sleeps SPYGLASS_FAKE_SSH_DELAY seconds rather than run a command.")
+It logs each command, or port forwarded to, in SPYGLASS_FAKE_SSH_LOG.
+Rather than run a command, it prints SPYGLASS_FAKE_SSH_ERROR to its
+standard error and exits with status 255, as ssh does when it cannot
+reach the host, or sleeps SPYGLASS_FAKE_SSH_DELAY seconds.  Rather than
+forward, it does the same with SPYGLASS_FAKE_SSH_FORWARD_ERROR after
+0.3 s: a stream that starts, then fails.")
 
 (defmacro spyglass-transport-test-with-ssh (vars &rest body)
   "Run BODY with VARS, (PROGRAM [LOG]), bound to a stand-in for ssh and its log.
@@ -276,20 +289,136 @@ POSIX shell and nc."
     (insert-file-contents log)
     (split-string (buffer-string) "\n" t)))
 
+(defun spyglass-transport-test-sentinel-first (process)
+  "Have Emacs run PROCESS's sentinel before it reads PROCESS's standard error.
+Wait, reading nothing, until PROCESS exited, then delete another
+process: Emacs then runs the sentinel of every process whose status
+changed, before it reads what waits in their pipes, as it does
+whenever some code deletes a process."
+  (let ((end (+ (float-time) 5)))
+    (while (and (process-live-p process) (< (float-time) end))))
+  (should-not (process-live-p process))
+  (delete-process (make-pipe-process :name "spyglass-other" :noquery t)))
+
+(defconst spyglass-transport-test-unreachable
+  "ssh: connect to host 192.0.2.1 port 22: Operation timed out"
+  "What ssh says when it cannot reach a host.")
+
 (ert-deftest spyglass-transport-ssh-unregistered ()
-  "A host where no server is registered fails, with what ssh said."
+  "A registration file that cannot be read fails, with ssh's status and what it said."
   (spyglass-transport-test-with-ssh (ssh log)
     (spyglass-transport-test-with ()
       (pcase-let ((`(,connection . ,lag)
                    (spyglass-transport-test-attempt
                     (spyglass-ssh-transport "peer" :program ssh :file "/nonexistent/server.json")
                     (spyglass-transport-test-reported "Cannot connect"))))
-        (should (cl-some (lambda (m) (string-match-p "no spyglass server registered on peer: .*nonexistent" m))
+        (should (cl-some (lambda (m) (string-match-p "\\`Cannot connect to attempt: ssh peer exited with status [1-9][0-9]*: .*nonexistent" m))
                          spyglass-test-errors))
         (should (eq (spyglass-connection-state connection) 'reconnecting))
         (should (equal (spyglass-transport-test-log log) '("cat /nonexistent/server.json")))
         (should-not (get-buffer " *spyglass-registration*"))
         (should-not (get-buffer " *spyglass-registration-stderr*"))
+        (should (< lag spyglass-transport-test-max-lag))))))
+
+(ert-deftest spyglass-transport-ssh-unreachable ()
+  "A host ssh cannot reach fails with ssh's status and error, not as unregistered."
+  (spyglass-transport-test-with-ssh (ssh)
+    (spyglass-transport-test-with ((process-environment
+                                    (cons (concat "SPYGLASS_FAKE_SSH_ERROR="
+                                                  spyglass-transport-test-unreachable)
+                                          process-environment)))
+      (pcase-let ((`(,connection . ,lag)
+                   (spyglass-transport-test-attempt
+                    (spyglass-ssh-transport "peer" :program ssh)
+                    (spyglass-transport-test-reported "Cannot connect"))))
+        (should (equal spyglass-test-errors
+                       (list (concat "Cannot connect to attempt: ssh peer exited with status 255: "
+                                     spyglass-transport-test-unreachable))))
+        (should (eq (spyglass-connection-state connection) 'reconnecting))
+        (should-not (get-buffer " *spyglass-registration*"))
+        (should-not (get-buffer " *spyglass-registration-stderr*"))
+        (should (< lag spyglass-transport-test-max-lag))))))
+
+(ert-deftest spyglass-transport-ssh-error-read-late ()
+  "What ssh said reaches the failure, though its exit is noticed before it is read."
+  (spyglass-transport-test-with-ssh (ssh)
+    (spyglass-transport-test-with ((process-environment
+                                    (cons (concat "SPYGLASS_FAKE_SSH_ERROR="
+                                                  spyglass-transport-test-unreachable)
+                                          process-environment)))
+      (let ((connection (spyglass-connect (spyglass-ssh-transport "peer" :program ssh)
+                                          :name "attempt")))
+        (spyglass-transport-test-sentinel-first
+         (cl-find ssh (process-list) :key (lambda (p) (car-safe (process-command p))) :test #'equal))
+        (spyglass-test-wait (lambda () spyglass-test-errors))
+        (should (equal spyglass-test-errors
+                       (list (concat "Cannot connect to attempt: ssh peer exited with status 255: "
+                                     spyglass-transport-test-unreachable))))
+        (should (eq (spyglass-connection-state connection) 'reconnecting))
+        (should-not (get-buffer " *spyglass-registration-stderr*"))))))
+
+(ert-deftest spyglass-transport-ssh-stream-error-read-late ()
+  "What ssh said as a stream ended is reported, though its exit is noticed first."
+  (spyglass-transport-test-with-ssh (ssh)
+    (spyglass-transport-test-with ((process-environment
+                                    (cons "SPYGLASS_FAKE_SSH_FORWARD_ERROR=channel 0: open failed: connect failed: Connection refused"
+                                          process-environment)))
+      (spyglass-test-start)
+      (let* ((connection (spyglass-connect (spyglass-ssh-transport "peer" :program ssh
+                                                                   :file spyglass-test--server-file)
+                                           :name "attempt"))
+             (stream (spyglass-test-wait (lambda () (spyglass-connection-process connection)))))
+        (should (process-live-p stream))
+        (spyglass-transport-test-sentinel-first stream)
+        (spyglass-test-wait (lambda () spyglass-test-errors))
+        (should (equal spyglass-test-errors
+                       '("attempt: channel 0: open failed: connect failed: Connection refused")))
+        (should (equal (spyglass-connection-ending connection) "exited with status 255"))
+        (should-not (get-buffer " *spyglass-peer-stderr*"))))))
+
+(ert-deftest spyglass-transport-ssh-error-held-open ()
+  "A process ssh started holding its standard error open delays the failure a moment only."
+  (spyglass-transport-test-with-ssh (ssh)
+    (spyglass-transport-test-with ((spyglass--stderr-grace 0.3))
+      (let ((start (float-time)))
+        (pcase-let ((`(,connection . ,lag)
+                     (spyglass-transport-test-attempt
+                      (spyglass-ssh-transport "peer" :program ssh
+                                              :file "/dev/null; echo held >&2; sleep 2 > /dev/null &")
+                      (spyglass-transport-test-reported "Cannot connect"))))
+          (should (equal spyglass-test-errors
+                         '("Cannot connect to attempt: no spyglass server registered on peer: held")))
+          (should (< 0.3 (- (float-time) start) 2))
+          (should (eq (spyglass-connection-state connection) 'reconnecting))
+          (should-not (get-buffer " *spyglass-registration-stderr*"))
+          (should (< lag spyglass-transport-test-max-lag)))))))
+
+(ert-deftest spyglass-transport-ssh-registration-empty ()
+  "A host reached where no server registered fails as unregistered, with what ssh said."
+  (spyglass-transport-test-with-ssh (ssh)
+    (spyglass-transport-test-with ()
+      (pcase-let ((`(,connection . ,lag)
+                   (spyglass-transport-test-attempt
+                    (spyglass-ssh-transport
+                     "peer" :program ssh
+                     :file "/dev/null; echo 'Warning: Permanently added peer to the list of known hosts.' >&2")
+                    (spyglass-transport-test-reported "Cannot connect"))))
+        (should (equal spyglass-test-errors
+                       '("Cannot connect to attempt: no spyglass server registered on peer: Warning: Permanently added peer to the list of known hosts.")))
+        (should (eq (spyglass-connection-state connection) 'reconnecting))
+        (should (< lag spyglass-transport-test-max-lag))))))
+
+(ert-deftest spyglass-transport-ssh-registration-killed ()
+  "Ssh killed by a signal while reading the registration fails, saying so."
+  (spyglass-transport-test-with-ssh (ssh)
+    (spyglass-transport-test-with ()
+      (pcase-let ((`(,connection . ,lag)
+                   (spyglass-transport-test-attempt
+                    (spyglass-ssh-transport "peer" :program ssh :file "/dev/null; kill -TERM $$")
+                    (spyglass-transport-test-reported "Cannot connect"))))
+        (should (equal spyglass-test-errors
+                       '("Cannot connect to attempt: ssh peer killed by signal 15")))
+        (should (eq (spyglass-connection-state connection) 'reconnecting))
         (should (< lag spyglass-transport-test-max-lag))))))
 
 (ert-deftest spyglass-transport-ssh-registration-times-out ()

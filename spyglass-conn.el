@@ -1094,33 +1094,36 @@ while no stream of it ended."
     (when (eq process (spyglass-connection-process connection))
       (spyglass--lost connection))))
 
-(defun spyglass--discard-process (process)
-  "Delete PROCESS, a stream, and the sink of its standard error.
-Return what it wrote to standard error, trimmed, or nil."
-  (let* ((sink (process-get process 'spyglass-stderr))
-         (buffer (and sink (process-buffer sink)))
-         (text (and (buffer-live-p buffer)
-                    (with-current-buffer buffer
-                      (string-trim (buffer-string))))))
+(defun spyglass--discard-process (process &optional callback)
+  "Delete PROCESS, a stream, and the sink of its standard error, and return nil.
+CALLBACK, if non-nil, is called with what PROCESS wrote to standard
+error, trimmed, or nil: at once, or once the sink has it all (see
+`spyglass--collect-sink')."
+  (let ((sink (process-get process 'spyglass-stderr)))
     (process-put process 'spyglass-connection nil)
+    (process-put process 'spyglass-stderr nil)
     (when (process-live-p process) (delete-process process))
     (when-let* ((pace (process-get process 'spyglass-pace)))
       (spyglass-wire-free-reader (spyglass--pace-fragments pace))
       (setf (spyglass--pace-fragments pace) nil))
-    (when sink
-      (when (process-live-p sink) (delete-process sink))
-      (when (buffer-live-p buffer) (kill-buffer buffer)))
-    (and text (not (string-empty-p text)) text)))
+    (cond (sink (spyglass--collect-sink sink (or callback #'ignore)))
+          (callback (funcall callback nil)))
+    ;; An older spyglass's registration read, going on as this one
+    ;; loads, takes the value as its standard error.
+    nil))
 
 (defun spyglass--lost (connection)
   "Handle the end of CONNECTION's stream."
   (let ((process (spyglass-connection-process connection)))
     (when process
       (puthash connection (spyglass--process-ending process) spyglass--endings)
-      (let ((stderr (spyglass--discard-process process)))
-        (when stderr
-          (spyglass--report connection "%s: %s"
-                            (spyglass-connection-label connection) stderr))))
+      (let ((ref (spyglass--ref connection)))
+        (spyglass--discard-process
+         process
+         (lambda (stderr)
+           (when-let* ((connection (and stderr (spyglass--deref ref))))
+             (spyglass--report connection "%s: %s"
+                               (spyglass-connection-label connection) stderr))))))
     (setf (spyglass-connection-process connection) nil
           (spyglass-connection-authenticated connection) nil)
     (spyglass-wire-free-reader (spyglass-connection-reader connection))
@@ -1690,11 +1693,43 @@ Emacs wait for its host, is not found."
                      :sentinel #'ignore))
 
 (defun spyglass--discard-sink (sink)
-  "Delete SINK, made by `spyglass--stderr-sink' for no process, and its buffer."
+  "Delete SINK, made by `spyglass--stderr-sink', and its buffer."
   (let ((buffer (process-buffer sink)))
     (when (process-live-p sink) (delete-process sink))
     (when (buffer-live-p buffer) (kill-buffer buffer))
     nil))
+
+(defvar spyglass--stderr-grace 1.0
+  "Seconds the standard error of a process that ended may stay open.
+A process it started may hold it open: what came by then is taken.")
+
+(defun spyglass--collect-sink (sink callback)
+  "Delete SINK once it read all its pipe holds, then call CALLBACK with it.
+SINK is made by `spyglass--stderr-sink'; CALLBACK gets the text,
+trimmed, or nil.  Emacs may run the sentinel of a process that ended
+before it read the process's standard error, as it does when any code
+deletes a process.  So CALLBACK is called once SINK reached the end of
+its pipe: at once if it did, else from SINK's sentinel, or after
+`spyglass--stderr-grace' seconds, a process started by the one that
+ended holding the pipe open."
+  (let ((timer nil) (done nil))
+    (cl-flet ((collect ()
+                (unless done
+                  (setq done t)
+                  (when timer (cancel-timer timer))
+                  (let* ((buffer (process-buffer sink))
+                         (text (and (buffer-live-p buffer)
+                                    (with-current-buffer buffer
+                                      (string-trim (buffer-string))))))
+                    (spyglass--discard-sink sink)
+                    (funcall callback (and text (not (string-empty-p text)) text))))))
+      (if (not (process-live-p sink))
+          (collect)
+        (set-process-sentinel sink (lambda (process _event)
+                                     (unless (process-live-p process)
+                                       (spyglass--guard nil (collect)))))
+        (setq timer (run-with-timer spyglass--stderr-grace nil
+                                    (lambda () (spyglass--guard nil (collect)))))))))
 
 (cl-defun spyglass-ssh-transport (host &key (program spyglass-ssh-program)
                                        (file spyglass-remote-registration-file)
@@ -1735,8 +1770,9 @@ PowerShell do."
 (defun spyglass--read-registration (host program args file callback)
   "Read the registration FILE on HOST through PROGRAM ARGS, then call CALLBACK.
 CALLBACK is called once: with the server's port and token, as a cons,
-and nil; or with nil and a message, at the latest after
-`spyglass-connect-timeout'."
+and nil; or with nil and a message, which tells how PROGRAM ended and
+what it wrote to standard error, at the latest `spyglass--stderr-grace'
+seconds after `spyglass-connect-timeout'."
   (let ((out (generate-new-buffer " *spyglass-registration*" t))
         (sink (spyglass--stderr-sink "spyglass-registration"))
         (finished nil) (timer nil) (process nil))
@@ -1746,13 +1782,18 @@ and nil; or with nil and a message, at the latest after
                 (when timer
                   (cancel-timer timer)
                   (setq timer nil))
-                (let ((stderr (if process
-                                  (spyglass--discard-process process)
-                                (spyglass--discard-sink sink))))
-                  (when (buffer-live-p out) (kill-buffer out))
-                  (funcall callback reg
-                           (and message
-                                (concat message (if stderr (concat ": " stderr) "")))))))
+                (when (buffer-live-p out) (kill-buffer out))
+                (cond ((not process)
+                       (spyglass--discard-sink sink)
+                       (funcall callback nil message))
+                      (reg
+                       (spyglass--discard-process process)
+                       (funcall callback reg nil))
+                      (t
+                       (spyglass--discard-process
+                        process
+                        (lambda (stderr)
+                          (funcall callback nil (if stderr (concat message ": " stderr) message))))))))
       (condition-case err
           (progn
             (setq process
@@ -1764,14 +1805,17 @@ and nil; or with nil and a message, at the latest after
                    :sentinel
                    (lambda (process _event)
                      (unless (or finished (process-live-p process))
-                       (let ((reg (and (eq (process-status process) 'exit)
-                                       (zerop (process-exit-status process))
-                                       (buffer-live-p out)
-                                       (with-current-buffer out
-                                         (spyglass-parse-registration (buffer-string))))))
-                         (if reg
-                             (finish reg nil)
-                           (finish nil (format "no spyglass server registered on %s" host))))))))
+                       (spyglass--guard nil
+                         (let* ((exited (and (eq (process-status process) 'exit)
+                                             (zerop (process-exit-status process))))
+                                (reg (and exited (buffer-live-p out)
+                                          (with-current-buffer out
+                                            (spyglass-parse-registration (buffer-string))))))
+                           (finish reg (cond (reg nil)
+                                             (exited (format "no spyglass server registered on %s"
+                                                             host))
+                                             (t (format "%s %s %s" (file-name-nondirectory program)
+                                                        host (spyglass--process-ending process)))))))))))
             (process-put process 'spyglass-stderr sink)
             (setq timer (run-with-timer
                          spyglass-connect-timeout nil

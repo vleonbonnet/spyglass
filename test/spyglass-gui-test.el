@@ -569,7 +569,7 @@ between steps."
             (attempt "ssh, no server"
                      (lambda () (spyglass-ssh-transport "peer" :program ssh
                                                         :file "/nonexistent/server.json"))
-                     (spyglass-transport-test-reported "no spyglass server registered"))
+                     (spyglass-transport-test-reported "ssh peer exited with status"))
             (attempt "ssh connects"
                      (lambda () (spyglass-ssh-transport "peer" :program ssh
                                                         :file spyglass-test--server-file))
