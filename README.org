@@ -37,7 +37,7 @@ The server listens on 127.0.0.1 only and writes its port and a random token to =
   (pop-to-buffer (spyglass-open conn "*shell*"))
 #+end_src
 
-=spyglass-ssh-transport= reads the remote registration file with =ssh HOST cat FILE= (=spyglass-remote-registration-file=), then runs =ssh -W 127.0.0.1:PORT HOST= for the stream; =spyglass-ssh-program= names the SSH client. Once a stream so made has authenticated, connecting again runs only the second, until one fails to. Interactively: =M-x spyglass-connect-host=, then =M-x spyglass-open-share=.
+=spyglass-ssh-transport= reads the remote registration file with =ssh HOST cat FILE= (=spyglass-remote-registration-file=), then runs =ssh -W 127.0.0.1:PORT HOST= for the stream; =spyglass-ssh-program= names the SSH client. SSH compresses the stream, unless =spyglass-ssh-compress= is nil. Once a stream so made has authenticated, connecting again runs only the second, until one fails to. Interactively: =M-x spyglass-connect-host=, then =M-x spyglass-open-share=.
 
 ** In a mirror
 

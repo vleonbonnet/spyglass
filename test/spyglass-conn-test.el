@@ -801,5 +801,29 @@ the stream is paced, and then on any system when forced."
               (kill-buffer buffer))
             (delete-directory dir t)))))))
 
+(ert-deftest spyglass-conn-test-ssh-stream-compressed ()
+  "SSH compresses streams to other hosts, unless told not to.
+The options of the transport come first: SSH takes the first value of an
+option it is given."
+  (let ((commands nil))
+    (cl-letf (((symbol-function 'spyglass--spawn)
+               (lambda (&rest arguments)
+                 (push (plist-get arguments :command) commands)
+                 (error "Not started")))
+              ((symbol-function 'spyglass--read-registration)
+               (lambda (_host _program _args _file callback) (funcall callback '(4242 . "token") nil))))
+      (cl-flet ((command (compress &rest args)
+                  (setq commands nil)
+                  (let ((spyglass-ssh-compress compress))
+                    (funcall (spyglass-ssh-transport "peer" :program "ssh" :args args) #'ignore))
+                  (should (length= commands 1))
+                  (car commands)))
+        (should (equal (command t)
+                       '("ssh" "-o" "Compression=yes" "-o" "BatchMode=yes" "-W" "127.0.0.1:4242" "peer")))
+        (should (equal (command nil)
+                       '("ssh" "-o" "BatchMode=yes" "-W" "127.0.0.1:4242" "peer")))
+        (should (equal (seq-take (command t "-o" "Compression=no") 5)
+                       '("ssh" "-o" "Compression=no" "-o" "Compression=yes")))))))
+
 (provide 'spyglass-conn-test)
 ;;; spyglass-conn-test.el ends here
