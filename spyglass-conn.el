@@ -1681,6 +1681,14 @@ Emacs wait for its host, is not found."
   :group 'spyglass
   :type 'string)
 
+(defcustom spyglass-ssh-compress t
+  "Non-nil to have SSH compress the streams to other hosts.
+What channels and mirrors carry, JSON and text, shrinks about ten times,
+which a slow link needs; SSH compresses faster than a local network
+carries.  The extra options a transport is given come first."
+  :group 'spyglass
+  :type 'boolean)
+
 (defcustom spyglass-remote-registration-file "~/.emacs.d/spyglass/server.json"
   "Registration file read on other hosts, as their shell names it."
   :group 'spyglass
@@ -1743,7 +1751,8 @@ one to the same port with the same token at once, and FILE is read
 again only after such a stream did not authenticate: Emacs waits for
 the system to start each process, which may be long.  It waits for
 neither process otherwise, and an attempt fails after
-`spyglass-connect-timeout'.
+`spyglass-connect-timeout'.  SSH compresses the stream (see
+`spyglass-ssh-compress').
 
 PROGRAM defaults to `spyglass-ssh-program'; ARGS are extra options,
 such as (\"-p\" \"2222\").  FILE goes to the remote shell as it is, so
@@ -1837,6 +1846,7 @@ ARGS are extra options for PROGRAM."
                          (spyglass--spawn
                           :name (format "spyglass-%s" host)
                           :command (append (list program) args
+                                           (and spyglass-ssh-compress (list "-o" "Compression=yes"))
                                            (list "-o" "BatchMode=yes" "-W"
                                                  (format "127.0.0.1:%d" port) host))
                           :coding 'binary :noquery t :connection-type 'pipe
