@@ -803,8 +803,8 @@ the stream is paced, and then on any system when forced."
 
 (ert-deftest spyglass-conn-test-ssh-stream-compressed ()
   "SSH compresses streams to other hosts, unless told not to.
-The options of the transport come first: SSH takes the first value of an
-option it is given."
+With -C, as SSH refuses \"-o Compression=yes\" when built without
+compression, and connects to nothing."
   (let ((commands nil))
     (cl-letf (((symbol-function 'spyglass--spawn)
                (lambda (&rest arguments)
@@ -819,11 +819,11 @@ option it is given."
                   (should (length= commands 1))
                   (car commands)))
         (should (equal (command t)
-                       '("ssh" "-o" "Compression=yes" "-o" "BatchMode=yes" "-W" "127.0.0.1:4242" "peer")))
+                       '("ssh" "-C" "-o" "BatchMode=yes" "-W" "127.0.0.1:4242" "peer")))
         (should (equal (command nil)
                        '("ssh" "-o" "BatchMode=yes" "-W" "127.0.0.1:4242" "peer")))
-        (should (equal (seq-take (command t "-o" "Compression=no") 5)
-                       '("ssh" "-o" "Compression=no" "-o" "Compression=yes")))))))
+        (should (equal (command t "-p" "2222")
+                       '("ssh" "-p" "2222" "-C" "-o" "BatchMode=yes" "-W" "127.0.0.1:4242" "peer")))))))
 
 (provide 'spyglass-conn-test)
 ;;; spyglass-conn-test.el ends here

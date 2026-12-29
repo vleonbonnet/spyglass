@@ -1685,7 +1685,8 @@ Emacs wait for its host, is not found."
   "Non-nil to have SSH compress the streams to other hosts.
 What channels and mirrors carry, JSON and text, shrinks about ten times,
 which a slow link needs; SSH compresses faster than a local network
-carries.  The extra options a transport is given come first."
+carries.  An SSH client built without compression, as the one of Emacs
+for Android, says so and connects without it."
   :group 'spyglass
   :type 'boolean)
 
@@ -1846,7 +1847,7 @@ ARGS are extra options for PROGRAM."
                          (spyglass--spawn
                           :name (format "spyglass-%s" host)
                           :command (append (list program) args
-                                           (and spyglass-ssh-compress (list "-o" "Compression=yes"))
+                                           (and spyglass-ssh-compress (list "-C"))
                                            (list "-o" "BatchMode=yes" "-W"
                                                  (format "127.0.0.1:%d" port) host))
                           :coding 'binary :noquery t :connection-type 'pipe
