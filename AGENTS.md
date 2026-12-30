@@ -13,9 +13,9 @@ Emacs Lisp library mirroring live buffers between two Emacs instances, on one ho
 
 You may evaluate code in the user's running Emacs through Anvil, to inspect state or to try a change; follow `~/.emacs.d/AGENTS.md` (no buffers displayed, no prompts).
 
-- This Mac installs spyglass from this checkout. After merging to main: `(val/elpaca/update-packages 'spyglass :rebuild t)` with `emacs-eval-async`.
-- Core, the Windows host, installs it from GitHub: once main is pushed, `ssh core "/ucrt64/bin/emacsclient -f ~/.emacs.d/server/server --eval \"(val/elpaca/update-packages 'spyglass)\""`.
-- Both run in the background. The outcome, or the failure: `(list (car (gethash (val/elpaca/package-key 'spyglass) val/elpaca/stories)) (val/maintenance/failure 'update (val/elpaca/package-key 'spyglass)))`.
+- This Mac installs spyglass from this checkout. After merging to main: `(maintenance-elpaca-update-packages 'spyglass :rebuild t)` with `emacs-eval-async`.
+- Core, the Windows host, installs it from GitHub: once main is pushed, `ssh core "/ucrt64/bin/emacsclient -f ~/.emacs.d/server/server --eval \"(maintenance-elpaca-update-packages 'spyglass)\""`.
+- Both run in the background. The outcome, or the failure: `(list (car (gethash (maintenance-elpaca-package-key 'spyglass) maintenance-elpaca-stories)) (maintenance-failure 'update (maintenance-elpaca-package-key 'spyglass)))`.
 
 ## Boundaries
 
