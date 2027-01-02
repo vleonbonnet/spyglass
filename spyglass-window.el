@@ -23,14 +23,14 @@
 ;; Ghostel renders its terminal through a window, so a Ghostel terminal
 ;; hidden on the owner stands still, and its mirrors with it.  While a
 ;; share needing a window (`spyglass-needs-window', or `:needs-window'
-;; of `spyglass-share') has viewers and no window shows its buffer,
-;; spyglass shows it in the window of a parking frame: an invisible
+;; of `spyglass-share') has viewers showing it and no window shows its
+;; buffer, spyglass shows it in the window of a parking frame: an invisible
 ;; frame on a graphical display, which is never made visible, never
 ;; selected but for an instant, as measuring a window does, never given
 ;; focus, and left out of `next-frame', desktops, tab bars and the
 ;; hooks run for new frames.  The parking frame is deleted as soon as
 ;; another window shows the buffer, the buffer is unshared or killed,
-;; or its last viewer leaves.  Each parked buffer has a frame of its
+;; or its last viewer hides its mirror or leaves.  Each parked buffer has a frame of its
 ;; own rather than a window in a frame shared by all: a parked terminal
 ;; takes the size its viewers' windows ask for, and windows of one
 ;; frame share their widths or their heights, so that sizing one would
@@ -39,7 +39,7 @@
 ;; Sizing.  A terminal has one grid, laid out by the programs in it for
 ;; its size.  Viewers report the size in cells of the window showing
 ;; their mirror ("sz"), when it opens and whenever it changes, and say
-;; when it gets focus; typing in a mirror counts as activity too.  The
+;; when it gets focus and when no window shows the mirror; typing in a mirror counts as activity too.  The
 ;; terminal takes the size `spyglass-size-policy' picks among the
 ;; viewers' windows and the owner's.  Terminals compute their size from
 ;; `window-adjust-process-window-size-function', Eat and vterm through
@@ -85,8 +85,8 @@ many cells, and glyph matrices with them."
 
 (defvar-local spyglass-needs-window nil
   "Non-nil when this buffer changes only while a window shows it.
-While it is shared, has viewers and no window shows it, spyglass shows
-it in a hidden window.  Ghostel's adapter sets it.")
+While it is shared, viewers show it and no window does here, spyglass
+shows it in a hidden window.  Ghostel's adapter sets it.")
 
 (defvar-local spyglass-park-function nil
   "Function called with no argument in this buffer once it is parked, or nil.
@@ -276,7 +276,7 @@ Return non-nil when it was resized."
   (let* ((buffer (spyglass-share-buffer share))
          (frame (spyglass-share-parked share))
          (want (and (buffer-live-p buffer)
-                    (spyglass-share-subs share)
+                    (spyglass--watched-p share)
                     (spyglass--needs-window-p share)
                     (null (spyglass--owner-windows buffer)))))
     (cond
@@ -494,7 +494,8 @@ to the terminal's first one, as Eat and vterm run `stty' first."
 (defun spyglass--owner-size-report (connection header _payload)
   "Note the size of the window showing a mirror, which CONNECTION's peer sends.
 HEADER has the subscription, columns `c' and rows `r', 0 when no
-window shows the mirror, and `f' true when it just got focus."
+window shows a terminal's mirror, `f' true when it just got focus, and
+`h' true when no window shows the mirror, which needs no update then."
   (when-let* ((sub (spyglass--sub-of connection header)))
     (let ((cols (plist-get header :c)) (rows (plist-get header :r))
           (share (spyglass--sub-share sub)))
@@ -508,7 +509,9 @@ window shows the mirror, and `f' true when it just got focus."
       (if (spyglass--sub-size sub)
           (spyglass--start-sizing)
         (spyglass--stop-sizing))
+      (spyglass--sub-set-hidden sub (eq (plist-get header :h) t))
       (when (buffer-live-p (spyglass-share-buffer share))
+        (spyglass--check-parking share)
         (spyglass--refit share)))))
 
 (defun spyglass--window-sub-event (sub event)

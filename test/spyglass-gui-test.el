@@ -256,6 +256,54 @@ windows on visible frames only."
       (and (= (length words) 2)
            (cons (string-to-number (cadr words)) (string-to-number (car words)))))))
 
+(ert-deftest spyglass-gui-hidden-mirror-releases-its-terminal ()
+  "A buffer needing a window is parked while a viewer shows its mirror only.
+Redisplay alone tells the viewer's Emacs that the mirror is shown."
+  (spyglass-test-with-connection connection
+    (let ((buffer (generate-new-buffer "parked-shown"))
+          (config (current-window-configuration))
+          (spyglass-mirror-update-hidden nil)
+          (other nil))
+      (unwind-protect
+          (spyglass-gui-test--with-visible-frame
+            (with-current-buffer buffer (insert "text\n"))
+            (set-window-buffer (selected-window) (get-buffer-create "*scratch*"))
+            (spyglass-share buffer :needs-window t)
+            (let ((mirror (spyglass-open connection (buffer-name buffer)))
+                  (share (spyglass-share-of buffer)))
+              (cl-flet ((follows ()
+                          (redisplay t)
+                          (spyglass-test-wait (lambda () (redisplay t) (spyglass-gui-test--parked-p buffer)))
+                          (should (spyglass-gui-test--parked-p buffer))
+                          (with-current-buffer buffer (insert "more\n"))
+                          (spyglass-test-converge buffer mirror))
+                        (rests ()
+                          (redisplay t)
+                          (spyglass-test-wait (lambda () (redisplay t) (not (spyglass--watched-p share))))
+                          (should-not (spyglass--watched-p share))
+                          (should-not (spyglass-gui-test--parked-p buffer))))
+                (set-window-buffer (selected-window) mirror)
+                (follows)
+                (set-window-buffer (selected-window) (get-buffer "*scratch*"))
+                (rests)
+                (set-window-buffer (selected-window) mirror)
+                (follows)
+                ;; A frame made invisible, then visible: no window changes.
+                (setq other (make-frame '((width . 40) (height . 10))))
+                (set-window-buffer (frame-root-window other) mirror)
+                (set-window-buffer (frame-selected-window (next-frame other)) (get-buffer "*scratch*"))
+                (follows)
+                (make-frame-invisible other t)
+                (spyglass--mirror-schedule-report)
+                (rests)
+                (make-frame-visible other)
+                (follows))
+              (kill-buffer mirror)))
+        (when (frame-live-p other) (delete-frame other t))
+        (set-window-configuration config)
+        (delete-other-windows)
+        (kill-buffer buffer)))))
+
 (ert-deftest spyglass-gui-parked-window-is-sized ()
   "A parked terminal's window takes the viewer's size; the owner's windows keep theirs."
   (spyglass-test-with-connection connection
@@ -407,6 +455,41 @@ windows on visible frames only."
         (delete-other-windows)
         (spyglass-gui-test--kill-terminal buffer)
         (should (null (spyglass-gui-test--parking-frames)))))))
+
+(ert-deftest spyglass-gui-ghostel-catches-up-once-shown ()
+  "A Ghostel terminal printing while its mirror is hidden shows it all later."
+  (spyglass-test-with-connection connection
+    (let ((buffer (spyglass-gui-test--ghostel))
+          (config (current-window-configuration))
+          (spyglass-mirror-update-hidden nil))
+      (unwind-protect
+          (spyglass-gui-test--with-visible-frame
+            (spyglass-share buffer)
+            (let ((mirror (spyglass-open connection (buffer-name buffer)))
+                  (share (spyglass-share-of buffer)))
+              (set-window-buffer (selected-window) mirror)
+              (spyglass-test-wait (lambda () (redisplay t) (spyglass-gui-test--parked-p buffer)))
+              (should (spyglass-gui-test--parked-p buffer))
+              (set-window-buffer (selected-window) (get-buffer-create "*scratch*"))
+              (spyglass-test-wait (lambda () (redisplay t) (not (spyglass--watched-p share))))
+              (should-not (spyglass-gui-test--parked-p buffer))
+              ;; The script prints its lines for two seconds, after one.
+              (spyglass-test-settle 4)
+              (should-not (spyglass--watched-p share))
+              (should-not (with-current-buffer mirror
+                            (save-excursion (goto-char 1) (search-forward "line 39" nil t))))
+              (set-window-buffer (selected-window) mirror)
+              (redisplay t)
+              (with-current-buffer mirror
+                (spyglass-test-wait (lambda () (save-excursion
+                                                 (goto-char 1)
+                                                 (search-forward "parked line 39" nil t))))
+                (should (save-excursion (goto-char 1) (search-forward "parked line 0\n" nil t)))
+                (should (save-excursion (goto-char 1) (search-forward "parked line 39" nil t))))
+              (kill-buffer mirror)))
+        (set-window-configuration config)
+        (delete-other-windows)
+        (spyglass-gui-test--kill-terminal buffer)))))
 
 (ert-deftest spyglass-gui-ghostel-mirrored-by-another-emacs ()
   "A parked Ghostel terminal's output reaches a mirror in another Emacs."

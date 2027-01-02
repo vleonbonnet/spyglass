@@ -105,7 +105,8 @@ See `spyglass--mirror-connection'.")
   (callback nil :documentation "Function called with (MIRROR EVENT DATA).")
   (sizable nil :documentation "Non-nil when the owner sizes its terminal to viewers' windows.")
   (grid nil :documentation "The owner's terminal size, (COLUMNS . ROWS), or nil.")
-  (sent-size nil :documentation "Window size last reported to the owner, or nil.")
+  (sent-size nil :documentation "What was last reported to the owner of the mirror's windows, or nil.
+See `spyglass--mirror-window-report'.")
   (stats nil :documentation "Plist of counters and samples."))
 
 (defun spyglass--mirror-connection (mirror)
@@ -134,7 +135,8 @@ mirror."
   (unless (eq state (spyglass--mirror-state mirror))
     (setf (spyglass--mirror-state mirror) state)
     (when reason (setf (spyglass--mirror-reason mirror) reason))
-    (when (and (eq state 'live) (spyglass--mirror-sizable mirror))
+    (when (and (eq state 'live) (spyglass--mirror-reports-p mirror))
+      (spyglass--mirror-watch-windows)
       (spyglass--mirror-schedule-report))
     (let ((buffer (spyglass--mirror-buffer mirror)))
       (when (buffer-live-p buffer)
@@ -895,12 +897,22 @@ nil to determine it now."
 (add-hook 'spyglass--attach-functions #'spyglass--mirror-attach)
 (add-hook 'spyglass--detach-functions #'spyglass--mirror-detach)
 
-;;;; Sizes
+;;;; Sizes and hidden mirrors
 
 (defcustom spyglass-mirror-size-delay 0.1
   "Seconds changes of windows gather before mirrors report their sizes."
   :group 'spyglass
   :type 'number)
+
+(defcustom spyglass-mirror-update-hidden nil
+  "Non-nil to keep mirrors up to date while no window shows them.
+Otherwise the owner sends nothing to a mirror no visible frame shows,
+and leaves alone a buffer all of whose mirrors are hidden; a mirror
+shown again gets what changed meanwhile.  Set it, for all mirrors or
+buffer-locally in some, when a program reads them without showing them;
+it counts from the next change of windows on."
+  :group 'spyglass
+  :type 'boolean)
 
 (defvar spyglass--mirror-size-timer nil
   "Timer reporting the sizes of mirrors' windows, or nil.")
@@ -912,7 +924,7 @@ nil to determine it now."
   "Buffer of the mirror last reported as focused, or nil.")
 
 (defvar spyglass--mirror-watching nil
-  "Non-nil while the window hooks of sizable mirrors are installed.")
+  "Non-nil while the window hooks of mirrors are installed.")
 
 (defun spyglass--mirror-window (buffer)
   "Return the window whose size BUFFER, a mirror, reports, or nil.
@@ -924,8 +936,38 @@ window showing it on a visible frame."
         (selected-window)
       (car (cl-sort windows #'> :key (lambda (w) (or (window-use-time w) 0)))))))
 
+(defun spyglass--mirror-reports-p (mirror)
+  "Return non-nil when MIRROR's owner hears of the windows showing it.
+For a terminal, which takes their size; for any other share, when the
+owner leaves buffers with hidden mirrors alone."
+  (or (spyglass--mirror-sizable mirror)
+      (spyglass-connection-capable-p (spyglass--mirror-connection mirror) "hd")))
+
+(defun spyglass--mirror-window-report (mirror)
+  "Return what MIRROR reports of its windows, (COLUMNS ROWS HIDDEN).
+The size is that of a terminal's window, else 0 by 0.  HIDDEN is
+non-nil when no window shows the mirror and it needs no update."
+  (let* ((buffer (spyglass--mirror-buffer mirror))
+         (window (spyglass--mirror-window buffer))
+         (size (if (and window (spyglass--mirror-sizable mirror))
+                   (spyglass-window-cells window)
+                 (cons 0 0))))
+    (list (car size) (cdr size)
+          (not (or window (buffer-local-value 'spyglass-mirror-update-hidden buffer))))))
+
+(defun spyglass--mirror-redisplayed (window)
+  "Report that WINDOW shows this mirror, last reported hidden.
+Redisplay runs it: a frame visible again runs no hook of windows."
+  (when (eq (frame-visible-p (window-frame window)) t)
+    (remove-hook 'pre-redisplay-functions #'spyglass--mirror-redisplayed t)
+    ;; The mirror shows old text until the owner hears of it.
+    (when spyglass--mirror-size-timer
+      (cancel-timer spyglass--mirror-size-timer))
+    (setq spyglass--mirror-size-timer
+          (run-with-timer 0 nil #'spyglass--mirror-report-sizes))))
+
 (defun spyglass--mirror-report-sizes ()
-  "Report to owners the windows of sizable mirrors that changed or got focus."
+  "Report to owners the windows of mirrors that changed or got focus."
   (setq spyglass--mirror-size-timer nil)
   (spyglass--guard nil
     (let ((focus (prog1 spyglass--mirror-focus (setq spyglass--mirror-focus nil)))
@@ -934,22 +976,30 @@ window showing it on a visible frame."
         (maphash
          (lambda (_ mirror)
            (let ((buffer (spyglass--mirror-buffer mirror)))
-             (when (and (spyglass--mirror-sizable mirror) (buffer-live-p buffer))
+             (when (and (buffer-live-p buffer) (spyglass--mirror-reports-p mirror))
                (setq any t)
                (when (and (eq (spyglass--mirror-state mirror) 'live)
                           (spyglass-connection-live-p connection)
                           (spyglass-connection-capable-p connection "sz"))
-                 (let* ((window (spyglass--mirror-window buffer))
-                        (size (if window (spyglass-window-cells window) (cons 0 0)))
-                        (focused (and window (eq buffer focus))))
+                 (pcase-let* ((report (spyglass--mirror-window-report mirror))
+                              (`(,cols ,rows ,hidden) report)
+                              (focused (and (eq buffer focus)
+                                            (spyglass--mirror-window buffer))))
+                   (with-current-buffer buffer
+                     (if hidden
+                         (add-hook 'pre-redisplay-functions
+                                   #'spyglass--mirror-redisplayed nil t)
+                       (remove-hook 'pre-redisplay-functions
+                                    #'spyglass--mirror-redisplayed t)))
                    (when (or focused
-                             (not (equal size (spyglass--mirror-sent-size mirror))))
-                     (setf (spyglass--mirror-sent-size mirror) size)
+                             (not (equal report (spyglass--mirror-sent-size mirror))))
+                     (setf (spyglass--mirror-sent-size mirror) report)
                      (spyglass--mirror-stat mirror :size-reports)
                      (spyglass--send connection
                                      (list :t "sz" :sub (spyglass--mirror-id mirror)
-                                           :c (car size) :r (cdr size)
-                                           :f (if focused t :false)))))))))
+                                           :c cols :r rows
+                                           :f (if focused t :false)
+                                           :h (if hidden t :false)))))))))
          (spyglass-connection-mirrors connection)))
       (unless any (spyglass--mirror-unwatch-windows)))))
 
@@ -973,21 +1023,25 @@ window showing it on a visible frame."
       (setq spyglass--mirror-focused nil))))
 
 (defun spyglass--mirror-watch-windows ()
-  "Report sizes and focus of mirrors' windows as they change."
+  "Report sizes and focus of mirrors' windows as they change.
+A change of focus may come from a frame made an icon, which hides the
+mirrors it shows."
   (unless spyglass--mirror-watching
     (setq spyglass--mirror-watching t)
     (add-hook 'window-size-change-functions #'spyglass--mirror-schedule-report)
     (add-hook 'window-buffer-change-functions #'spyglass--mirror-schedule-report)
     (add-hook 'window-selection-change-functions #'spyglass--mirror-check-focus)
+    (add-function :after after-focus-change-function #'spyglass--mirror-schedule-report)
     (add-function :after after-focus-change-function #'spyglass--mirror-check-focus)))
 
 (defun spyglass--mirror-unwatch-windows ()
-  "Stop watching windows: no sizable mirror is left."
+  "Stop watching windows: no mirror reporting them is left."
   (when spyglass--mirror-watching
     (setq spyglass--mirror-watching nil)
     (remove-hook 'window-size-change-functions #'spyglass--mirror-schedule-report)
     (remove-hook 'window-buffer-change-functions #'spyglass--mirror-schedule-report)
     (remove-hook 'window-selection-change-functions #'spyglass--mirror-check-focus)
+    (remove-function after-focus-change-function #'spyglass--mirror-schedule-report)
     (remove-function after-focus-change-function #'spyglass--mirror-check-focus)))
 
 ;;;; Input

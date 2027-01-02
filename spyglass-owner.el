@@ -289,7 +289,7 @@ EVENT is `opened', `resumed', `orphaned', `freed' or `input'.  For
 spyglass-window.el, which sizes and parks shared buffers.")
 
 (defvar spyglass--poll-functions nil
-  "Functions called with each subscribed share when polling.
+  "Functions called with each watched share when polling.
 Called in the share's buffer.")
 
 (defvar spyglass--meta-functions nil
@@ -431,6 +431,43 @@ the buffer as it is now; ranges that overlap or touch merge."
       (setq shift (+ shift (- (cadr iv) (nth 2 iv)))))
     (nreverse out)))
 
+;;;; Watched shares
+
+;; A share whose mirrors are all hidden has no one to look at it: only
+;; its hooks run, noting where it changed, until a viewer shows its
+;; mirror again and what changed is captured and sent.
+
+(defvar spyglass--hidden-subs (make-hash-table :test #'eq :weakness 'key)
+  "Subscriptions whose viewers said that no window shows their mirrors.
+Kept apart from their slots, so that subscriptions made by an older
+spyglass loaded before keep working.")
+
+(defun spyglass--sub-watched-p (sub)
+  "Return non-nil unless SUB's viewer said that no window shows its mirror."
+  (not (gethash sub spyglass--hidden-subs)))
+
+(defun spyglass--watched-p (share)
+  "Return non-nil when a viewer may be looking at a mirror of SHARE."
+  (and (spyglass-share-mode share)
+       (cl-some #'spyglass--sub-watched-p (spyglass-share-subs share))))
+
+(defun spyglass--sub-set-hidden (sub hidden)
+  "Note that no window shows SUB's mirror if HIDDEN, else that one may.
+A mirror shown again is sent what changed meanwhile as soon as idle."
+  (cond
+   (hidden (puthash sub t spyglass--hidden-subs))
+   ((not (spyglass--sub-watched-p sub))
+    (let ((share (spyglass--sub-share sub)) (now (float-time)))
+      ;; What waited for a viewer was not late: its latency counts from
+      ;; here.
+      (when (and (spyglass-share-change-time share) (not (spyglass--watched-p share)))
+        (setf (spyglass-share-change-time share) now))
+      (when (spyglass--sub-ct sub)
+        (setf (spyglass--sub-ct sub) now)))
+    (remhash sub spyglass--hidden-subs)
+    (spyglass--start-poll)
+    (spyglass--schedule-flush t))))
+
 ;;;; Hooks in shared buffers
 
 (defun spyglass--active-p (share)
@@ -468,7 +505,8 @@ the buffer as it is now; ranges that overlap or touch merge."
             (spyglass-share-hook-modiff share) (buffer-modified-tick))
       (unless (spyglass-share-change-time share)
         (setf (spyglass-share-change-time share) (float-time)))
-      (spyglass--schedule-flush))))
+      (when (spyglass--watched-p share)
+        (spyglass--schedule-flush)))))
 (put 'spyglass--after-change 'permanent-local-hook t)
 
 (defun spyglass--before-change (_beg _end)
@@ -574,7 +612,8 @@ nothing for buffers no one subscribes to."
             (setf (spyglass-share-hook-modiff share) (buffer-modified-tick))
             (unless (spyglass-share-change-time share)
               (setf (spyglass-share-change-time share) (float-time)))
-            (spyglass--schedule-flush)))))))
+            (when (spyglass--watched-p share)
+              (spyglass--schedule-flush))))))))
 
 ;;;; Shadow
 
@@ -1393,7 +1432,8 @@ just captured."
           (first t))
       (catch 'done
         (while (and (< (spyglass--sub-inflight sub) spyglass-window)
-                    (spyglass--sub-live-p sub))
+                    (spyglass--sub-live-p sub)
+                    (spyglass--sub-watched-p sub))
           (when (and deadline (not first) (> (float-time) deadline))
             (spyglass--schedule-flush t)
             (throw 'done nil))
@@ -1426,17 +1466,17 @@ just captured."
         (spyglass--share-stat share :window-full)))))
 
 (defun spyglass--flush ()
-  "Capture every subscribed share and send its viewers what is due."
+  "Capture every watched share and send its viewers what is due."
   (setq spyglass--flush-timer nil)
   (if spyglass--sending
       (spyglass--schedule-flush)
     (spyglass--flush-1)))
 
 (defun spyglass--flush-1 ()
-  "Capture every subscribed share and send its viewers what is due."
+  "Capture every watched share and send its viewers what is due."
   (let ((deadline (+ (float-time) spyglass-tick-budget)))
     (dolist (share spyglass--shares)
-      (when (and (spyglass-share-mode share)
+      (when (and (spyglass--watched-p share)
                  (buffer-live-p (spyglass-share-buffer share)))
         (spyglass--flush-share share deadline)))))
 
@@ -1457,7 +1497,7 @@ just captured."
 ;;;; Polling
 
 (defun spyglass--start-poll ()
-  "Start polling subscribed shares, unless already.
+  "Start polling watched shares and orphans, unless already.
 The timer stays armed whatever ends a poll (see `spyglass--run-repeating')."
   (unless spyglass--poll-timer
     (setq spyglass--poll-timer
@@ -1465,18 +1505,20 @@ The timer stays armed whatever ends a poll (see `spyglass--run-repeating')."
                           #'spyglass--run-repeating #'spyglass--poll))))
 
 (defun spyglass--poll ()
-  "Look for changes made without hooks, sweep, and expire orphans."
+  "Look for changes of watched shares made without hooks, sweep, expire orphans.
+Polling stops while no share is watched and no subscription an orphan."
   (spyglass--guard nil
     (let ((now (float-time)) (active nil) (expired nil))
       (maphash (lambda (_key sub)
-                 (when (and (spyglass--sub-orphaned sub)
-                            (> (- now (spyglass--sub-orphaned sub))
-                               spyglass-resume-timeout))
-                   (push sub expired)))
+                 (when (spyglass--sub-orphaned sub)
+                   (setq active t)
+                   (when (> (- now (spyglass--sub-orphaned sub))
+                            spyglass-resume-timeout)
+                     (push sub expired))))
                spyglass--subs)
       (dolist (sub expired) (spyglass--sub-free sub "expired"))
       (dolist (share spyglass--shares)
-        (when (and (spyglass-share-mode share)
+        (when (and (spyglass--watched-p share)
                    (buffer-live-p (spyglass-share-buffer share)))
           (setq active t)
           (with-current-buffer (spyglass-share-buffer share)
@@ -1637,8 +1679,9 @@ The timer stays armed whatever ends a poll (see `spyglass--run-repeating')."
         (setf (spyglass--sub-unacked sub) (nreverse kept)
               (spyglass--sub-acked sub) seq
               (spyglass--sub-inflight sub) (- (spyglass--sub-inflight sub) freed))
-        (when (or (spyglass--sub-intervals sub)
-                  (> (hash-table-count (spyglass--sub-ov-dirty sub)) 0))
+        (when (and (spyglass--sub-watched-p sub)
+                   (or (spyglass--sub-intervals sub)
+                       (> (hash-table-count (spyglass--sub-ov-dirty sub)) 0)))
           (spyglass--schedule-flush))))))
 
 (defun spyglass--owner-fontify (connection header _payload)
@@ -1736,6 +1779,8 @@ The timer stays armed whatever ends a poll (see `spyglass--run-repeating')."
                  (spyglass--sub-free sub "disconnected"))
         (setf (spyglass--sub-connection sub) nil
               (spyglass--sub-orphaned sub) (float-time))
+        ;; Polling expires it, whether or not its share is watched.
+        (spyglass--start-poll)
         (spyglass--sub-event sub 'orphaned)))))
 
 (spyglass--register-handler "open" #'spyglass--owner-open)

@@ -29,6 +29,9 @@
 (require 'cl-lib)
 (require 'spyglass)
 
+;; Most tests read mirrors no window shows.
+(setq spyglass-mirror-update-hidden t)
+
 (defvar spyglass-test-errors nil
   "Errors reported during the current test, newest first.")
 

@@ -342,6 +342,191 @@ size, and `process-tty-name' is nil."
                            (default-value 'window-adjust-process-window-size-function)))))
         (spyglass-window-test--kill buffer)))))
 
+;;;; Hidden mirrors
+
+(defun spyglass-window-test--show (mirror)
+  "Show MIRROR in the selected window and have its viewer report it."
+  (set-window-buffer (selected-window) mirror)
+  (spyglass--mirror-report-sizes))
+
+(defun spyglass-window-test--hide (mirror share)
+  "Hide MIRROR and wait until SHARE, its owner's, hears that it is."
+  (set-window-buffer (selected-window) (get-buffer-create "*scratch*"))
+  (should-not (get-buffer-window mirror t))
+  (spyglass--mirror-report-sizes)
+  (spyglass-test-wait (lambda () (not (spyglass--watched-p share))))
+  (should-not (spyglass--watched-p share)))
+
+(defun spyglass-window-test--work (share)
+  "Return what the owner did for SHARE: captures, frames, sweeps, comparisons."
+  (let ((stats (spyglass-share-stats share)))
+    (list (plist-get stats :captures) (plist-get stats :frames)
+          (plist-get stats :full-scans) (plist-get stats :tick)
+          (spyglass-share-sweep-time share))))
+
+(defun spyglass-window-test--hidden-then-shown (capture)
+  "Check that a share captured as CAPTURE rests while its mirror is hidden."
+  (spyglass-test-with-connection connection
+    (spyglass-window-test--with-windows
+      (with-temp-buffer
+        (rename-buffer "rests" t)
+        (dotimes (i 200) (insert (format "line %d\n" i)))
+        (spyglass-share (current-buffer) :capture capture)
+        (let* ((spyglass-mirror-update-hidden nil)
+               (buffer (current-buffer))
+               (share (spyglass-share-of buffer))
+               (overlay (make-overlay 1 5))
+               (mirror (spyglass-open connection (buffer-name buffer))))
+          (overlay-put overlay 'face 'bold)
+          (spyglass-window-test--show mirror)
+          (spyglass-test-converge buffer mirror)
+          (should (spyglass--watched-p share))
+          (spyglass-window-test--hide mirror share)
+          ;; Nothing is watched: not even the timer polling shares is left.
+          (spyglass-test-wait (lambda () (null spyglass--poll-timer)))
+          (should-not spyglass--poll-timer)
+          (spyglass-test-settle 0.1)
+          (let ((work (spyglass-window-test--work share))
+                (text (with-current-buffer mirror (buffer-string))))
+            (goto-char (point-max))
+            (dotimes (i 20)
+              (insert (format "hidden %d\n" i))
+              (spyglass-test-settle 0.01))
+            (goto-char (point-min))
+            (delete-region 1 20)
+            ;; Changes without hooks, text and properties, as terminals make.
+            (let ((inhibit-modification-hooks t))
+              (goto-char 500)
+              (insert "no hook")
+              (put-text-property 100 120 'face 'italic))
+            (move-overlay overlay 50 60)
+            (spyglass-test-settle 0.5)
+            (should (equal (spyglass-window-test--work share) work))
+            (should-not spyglass--poll-timer)
+            (should (equal (with-current-buffer mirror (buffer-string)) text)))
+          (spyglass-window-test--show mirror)
+          (spyglass-test-converge buffer mirror)
+          (unless (eq capture 'direct)
+            (spyglass-test-wait (lambda () (equal (spyglass-test-overlays buffer t)
+                                                  (spyglass-test-overlays mirror))))
+            (should (equal (spyglass-test-overlays buffer t) (spyglass-test-overlays mirror))))
+          (should spyglass--poll-timer)
+          ;; Watched again, it is followed as before.
+          (insert "shown")
+          (spyglass-test-converge buffer mirror))))))
+
+(ert-deftest spyglass-window-hidden-mirror-rests ()
+  "The owner leaves alone a buffer whose mirror is hidden, until it is shown."
+  (spyglass-window-test--hidden-then-shown 'shadow))
+
+(ert-deftest spyglass-window-hidden-mirror-rests-direct ()
+  "A buffer captured directly rests too while its mirror is hidden."
+  (spyglass-window-test--hidden-then-shown 'direct))
+
+(ert-deftest spyglass-window-hidden-mirror-among-others ()
+  "A hidden mirror gets nothing while another viewer's shows every change."
+  (spyglass-test-with-connection connection
+    (let ((second (spyglass-test-connect "second")))
+      ;; One instance on both: its subscriptions' keys must differ.
+      (setf (spyglass-connection-next-sub second) 1000)
+      (spyglass-window-test--with-windows
+        (with-temp-buffer
+          (rename-buffer "shared-view" t)
+          (insert "first\n")
+          (spyglass-share (current-buffer))
+          (let* ((spyglass-mirror-update-hidden nil)
+                 (buffer (current-buffer))
+                 (share (spyglass-share-of buffer))
+                 (shown (spyglass-open connection (buffer-name buffer)))
+                 (hidden (spyglass-open second (buffer-name buffer)))
+                 (window (split-window)))
+            (set-window-buffer (selected-window) shown)
+            (set-window-buffer window hidden)
+            (spyglass-test-converge buffer shown)
+            (spyglass-test-converge buffer hidden)
+            (spyglass--mirror-report-sizes)
+            (delete-window window)
+            (spyglass--mirror-report-sizes)
+            (spyglass-test-wait
+             (lambda () (cl-some (lambda (sub) (not (spyglass--sub-watched-p sub)))
+                                 (spyglass-share-subs share))))
+            (should (spyglass--watched-p share))
+            (dotimes (i 5)
+              (insert (format "change %d\n" i))
+              (spyglass-test-converge buffer shown))
+            (spyglass-test-settle 0.3)
+            (should (equal (with-current-buffer hidden (buffer-string)) "first\n"))
+            (set-window-buffer (split-window) hidden)
+            (spyglass--mirror-report-sizes)
+            (spyglass-test-converge buffer hidden)))))))
+
+(ert-deftest spyglass-window-hidden-mirror-read-by-a-program ()
+  "`spyglass-mirror-update-hidden' keeps a mirror no window shows up to date."
+  (spyglass-test-with-connection connection
+    (with-temp-buffer
+      (rename-buffer "read" t)
+      (insert "one\n")
+      (spyglass-share (current-buffer))
+      (let* ((spyglass-mirror-update-hidden nil)
+             (buffer (current-buffer))
+             (mirror (spyglass-open connection (buffer-name buffer))))
+        (with-current-buffer mirror (setq-local spyglass-mirror-update-hidden t))
+        (spyglass-test-converge buffer mirror)
+        (spyglass--mirror-report-sizes)
+        (spyglass-test-settle 0.2)
+        (should (spyglass--watched-p (spyglass-share-of buffer)))
+        (insert "two\n")
+        (spyglass-test-converge buffer mirror)))))
+
+(ert-deftest spyglass-window-hidden-mirror-across-streams ()
+  "A hidden mirror rests across a lost stream, and its orphan still expires."
+  (spyglass-test-with-connection connection
+    (spyglass-window-test--with-windows
+      (with-temp-buffer
+        (rename-buffer "lost" t)
+        (insert "one\n")
+        (spyglass-share (current-buffer))
+        (let* ((spyglass-mirror-update-hidden nil)
+               (buffer (current-buffer))
+               (share (spyglass-share-of buffer))
+               (mirror (spyglass-open connection (buffer-name buffer))))
+          (spyglass-window-test--show mirror)
+          (spyglass-test-converge buffer mirror)
+          (spyglass-window-test--hide mirror share)
+          (spyglass-reconnect connection t)
+          (insert "two\n")
+          (spyglass-test-wait (lambda () (plist-get (spyglass-share-stats share) :resumes)))
+          (should (plist-get (spyglass-share-stats share) :resumes))
+          (spyglass-test-settle 0.3)
+          (should-not (spyglass--watched-p share))
+          (should (equal (with-current-buffer mirror (buffer-string)) "one\n"))
+          (spyglass-window-test--show mirror)
+          (spyglass-test-converge buffer mirror)
+          ;; Nothing watched and its viewer gone for good.
+          (spyglass-window-test--hide mirror share)
+          (spyglass-test-wait (lambda () (null spyglass--poll-timer)))
+          (let ((spyglass-resume-timeout 0.1))
+            (spyglass--owner-detach
+             (spyglass--sub-connection (spyglass-window-test--sub share)) nil)
+            (spyglass-test-wait (lambda () (null (spyglass-share-subs share))))
+            (should (null (spyglass-share-subs share)))
+            (should (null (spyglass-share-mode share)))))))))
+
+(ert-deftest spyglass-window-hidden-mirror-of-an-older-owner ()
+  "An owner predating hidden mirrors hears of terminals' windows alone."
+  (spyglass-test-with-connection connection
+    (with-temp-buffer
+      (rename-buffer "older" t)
+      (insert "text")
+      (setf (spyglass-connection-peer-caps connection)
+            (remove "hd" (spyglass-connection-peer-caps connection)))
+      (let* ((spyglass-mirror-update-hidden nil)
+             (mirror (spyglass-test-mirror connection (current-buffer))))
+        (spyglass--mirror-report-sizes)
+        (spyglass-test-settle 0.3)
+        (should-not (plist-get (spyglass-mirror-stats mirror) :size-reports))
+        (should (spyglass--watched-p (spyglass-share-of (current-buffer))))))))
+
 (defconst spyglass-window-test--size-loop "while :; do stty size; sleep 0.1; done"
   "Shell loop printing the size of its terminal, as the program in it sees it.")
 

@@ -61,6 +61,9 @@
 (require 'cl-lib)
 (require 'spyglass)
 
+;; The benchmarks compare mirrors no window shows.
+(setq spyglass-mirror-update-hidden t)
+
 (defvar spyglass-bench-rss-limit (* 2 1024 1024)
   "Resident memory, in KB, past which a benchmark Emacs kills itself.")
 
