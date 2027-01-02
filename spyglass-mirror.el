@@ -119,6 +119,12 @@ mirror."
 (defvar spyglass--mirror-titles (make-hash-table :test #'eq :weakness 'key)
   "Titles mirrors were opened with, by mirror.")
 
+(defvar spyglass--mirror-snapshots (make-hash-table :test #'eq :weakness 'key)
+  "Buffers holding the snapshots still arriving, by mirror.
+A snapshot comes in frames of at most `spyglass-frame-chars'
+characters, which a slow owner or link spreads over seconds: until the
+last, the mirror goes on showing the text it had.")
+
 (defvar-local spyglass--mirror nil
   "The mirror shown in this buffer.")
 (put 'spyglass--mirror 'permanent-local t)
@@ -315,9 +321,10 @@ The buffer, named BUFFER-NAME or after the share and the peer, fills
 asynchronously.  CALLBACK, if non-nil, is called with (MIRROR EVENT
 DATA): `state' with the mirror's new state, `error' with a message
 from the owner.  BUFFER, a buffer whose mirror closed, is opened in
-instead of a new buffer, emptied first: windows showing it show the new
-mirror, as for an application opening anew a mirror that a connection
-lost for good closed.  TITLE names the mirror in its header line
+instead of a new buffer: windows showing it show the new mirror, as for
+an application opening anew a mirror that a connection lost for good
+closed.  It shows what it did until the owner sent all its text, then
+changes where that differs.  TITLE names the mirror in its header line
 instead of SHARE-ID.  Opening a share already mirrored on CONNECTION
 returns that mirror's buffer."
   (or (cl-loop for m being the hash-values of (spyglass-connection-mirrors connection)
@@ -342,7 +349,7 @@ returns that mirror's buffer."
                       :overlays (make-hash-table :test #'eql))))
         (with-current-buffer buffer
           (if old
-              (spyglass--mirror-clear old)
+              (spyglass--mirror-take-over mirror old)
             (spyglass-mirror-mode))
           (setq spyglass--mirror mirror))
         (when title
@@ -352,18 +359,20 @@ returns that mirror's buffer."
           (spyglass--mirror-send-open mirror))
         buffer)))
 
-(defun spyglass--mirror-clear (mirror)
-  "Empty the buffer of MIRROR, closed, for another mirror to fill it."
-  (with-current-buffer (spyglass--mirror-buffer mirror)
-    (let ((inhibit-read-only t))
-      (widen)
-      (erase-buffer))
-    (maphash (lambda (_ ov) (delete-overlay ov)) (spyglass--mirror-overlays mirror))
-    (clrhash (spyglass--mirror-overlays mirror))
-    (when (spyglass--mirror-cursor mirror)
-      (delete-overlay (spyglass--mirror-cursor mirror)))
-    (when (memq #'spyglass--mirror-jit (bound-and-true-p jit-lock-functions))
-      (jit-lock-unregister #'spyglass--mirror-jit))))
+(defun spyglass--mirror-take-over (mirror old)
+  "Have MIRROR go on showing in their buffer what OLD, closed, shows.
+MIRROR gets what OLD's owner told: the overlays, the cursor, which the
+windows at it follow, and the description of the buffer."
+  (setf (spyglass--mirror-overlays mirror) (spyglass--mirror-overlays old)
+        (spyglass--mirror-cursor mirror) (spyglass--mirror-cursor old)
+        (spyglass--mirror-point mirror) (spyglass--mirror-point old)
+        (spyglass--mirror-window-start mirror) (spyglass--mirror-window-start old)
+        (spyglass--mirror-meta mirror) (spyglass--mirror-meta old)
+        (spyglass--mirror-header mirror) (spyglass--mirror-header old)
+        (spyglass--mirror-grid mirror) (spyglass--mirror-grid old))
+  (when-let* ((lines (gethash old spyglass--mirror-lines)))
+    (puthash mirror lines spyglass--mirror-lines)
+    (remhash old spyglass--mirror-lines)))
 
 (defun spyglass--mirror-send-open (mirror &optional fresh)
   "Ask MIRROR's owner for its updates, resuming unless FRESH."
@@ -388,6 +397,7 @@ The buffer stays, showing what it showed."
 
 (defun spyglass--mirror-finish (mirror reason)
   "Mark MIRROR closed for REASON and forget it on its connection."
+  (spyglass--mirror-drop-snapshot mirror)
   (remhash (spyglass--mirror-id mirror)
            (spyglass-connection-mirrors (spyglass--mirror-connection mirror)))
   (spyglass--mirror-set-state mirror 'closed reason))
@@ -563,14 +573,53 @@ Updates are ignored until the snapshot comes."
   (setf (spyglass--mirror-resync mirror) t)
   (spyglass--mirror-send-open mirror t))
 
-(defun spyglass--mirror-reset (mirror epoch)
-  "Empty MIRROR for a snapshot of subscription EPOCH."
-  (with-current-buffer (spyglass--mirror-buffer mirror)
-    (let ((inhibit-read-only t))
-      (widen)
-      (erase-buffer)))
+(defun spyglass--mirror-snapshot (mirror)
+  "Return the buffer of the snapshot of MIRROR still arriving, or nil."
+  (when-let* ((buffer (gethash mirror spyglass--mirror-snapshots)))
+    (unless (buffer-live-p buffer)
+      (error "The buffer of its snapshot was killed"))
+    buffer))
+
+(defun spyglass--mirror-drop-snapshot (mirror)
+  "Forget the snapshot of MIRROR still arriving, if any."
+  (when-let* ((buffer (gethash mirror spyglass--mirror-snapshots)))
+    (remhash mirror spyglass--mirror-snapshots)
+    (when (buffer-live-p buffer) (kill-buffer buffer))))
+
+(defconst spyglass--mirror-snapshot-diff-time 0.1
+  "Seconds finding what differs between a snapshot and the text shown may take.
+More than for an update: a snapshot is the whole text, and is rare.")
+
+(defun spyglass--mirror-delete-overlays (mirror)
+  "Delete the overlays of MIRROR its owner described."
   (maphash (lambda (_ ov) (delete-overlay ov)) (spyglass--mirror-overlays mirror))
-  (clrhash (spyglass--mirror-overlays mirror))
+  (clrhash (spyglass--mirror-overlays mirror)))
+
+(defun spyglass--mirror-show-snapshot (mirror snapshot)
+  "Show in the current buffer, MIRROR's, the whole text of the buffer SNAPSHOT.
+Only what differs is replaced, so that who reads it stays where they are.
+The oldest lines first, which a terminal at the limit of its scrollback
+dropped: found by what SNAPSHOT starts with, as a diff by characters may
+rather change each line into a later one."
+  (spyglass--mirror-delete-overlays mirror)
+  (without-restriction
+    (let ((text (with-current-buffer snapshot (buffer-string)))
+          (case-fold-search nil))
+      (save-excursion
+        (goto-char (point-min))
+        (when (search-forward (string-limit text 500) nil t)
+          (delete-region (point-min) (match-beginning 0))))
+      (spyglass--mirror-replace 1 (buffer-size) text spyglass--mirror-snapshot-diff-time)))
+  (spyglass--mirror-drop-snapshot mirror))
+
+(defun spyglass--mirror-reset (mirror epoch)
+  "Have MIRROR wait for a snapshot of subscription EPOCH.
+Its frames gather in a buffer of their own while MIRROR shows a text,
+which stays until they are all there (see `spyglass--mirror-apply')."
+  (spyglass--mirror-drop-snapshot mirror)
+  (if (zerop (buffer-size (spyglass--mirror-buffer mirror)))
+      (spyglass--mirror-delete-overlays mirror)
+    (puthash mirror (generate-new-buffer " *spyglass-snapshot*" t) spyglass--mirror-snapshots))
   (clrhash (spyglass--mirror-styles mirror))
   (clrhash (spyglass--mirror-faces mirror))
   (setf (spyglass--mirror-epoch mirror) (and (stringp epoch) epoch)
@@ -579,8 +628,13 @@ Updates are ignored until the snapshot comes."
   (spyglass--mirror-stat mirror :snapshots))
 
 (defun spyglass--mirror-apply (mirror header payload)
-  "Apply the update HEADER with PAYLOAD to MIRROR."
+  "Apply the update HEADER with PAYLOAD to MIRROR.
+One of a snapshot that replaces a text shown goes to the snapshot's
+buffer.  The last of them shows the whole: the first to tell the
+owner's cursor, which an owner does once it sent all its text."
   (let* ((start (float-time))
+         (snapshot (spyglass--mirror-snapshot mirror))
+         (whole (or (null snapshot) (plist-get header :pt)))
          (text (if payload
                    (spyglass-wire-decode-payload payload (plist-get header :sur))
                  ""))
@@ -602,18 +656,21 @@ Updates are ignored until the snapshot comes."
       (let ((inhibit-read-only t)
             (deactivate-mark nil)
             (following (spyglass--mirror-following mirror)))
-        (save-restriction
-          (widen)
-          (seq-doseq (op (or (plist-get header :ops) []))
-            (setq offset (spyglass--mirror-apply-op op text offset styles)))
-          (spyglass--mirror-apply-overlays mirror header styles))
+        (with-current-buffer (or snapshot (current-buffer))
+          (without-restriction
+            (seq-doseq (op (or (plist-get header :ops) []))
+              (setq offset (spyglass--mirror-apply-op op text offset styles)))))
         (when-let* ((meta (plist-get header :meta)))
           (spyglass--mirror-apply-meta mirror meta))
-        (let ((pt (plist-get header :pt)) (ws (plist-get header :ws)))
-          (when (natnump ws) (setf (spyglass--mirror-window-start mirror) ws))
-          (when (natnump pt) (spyglass--mirror-apply-point mirror pt following)))))
+        (when whole
+          (when snapshot (spyglass--mirror-show-snapshot mirror snapshot))
+          (without-restriction
+            (spyglass--mirror-apply-overlays mirror header styles))
+          (let ((pt (plist-get header :pt)) (ws (plist-get header :ws)))
+            (when (natnump ws) (setf (spyglass--mirror-window-start mirror) ws))
+            (when (natnump pt) (spyglass--mirror-apply-point mirror pt following))))))
     (setf (spyglass--mirror-seq mirror) (plist-get header :seq))
-    (unless (eq (spyglass--mirror-state mirror) 'live)
+    (when (and whole (not (eq (spyglass--mirror-state mirror) 'live)))
       (spyglass--mirror-set-state mirror 'live))
     (let ((now (float-time))
           (ct (plist-get header :ct))
@@ -649,10 +706,10 @@ the next op's text.  Malformed ops signal `spyglass-wire-error'."
       (spyglass--mirror-replace beg old string))
     (+ offset len)))
 
-(defun spyglass--mirror-replace (beg old string)
+(defun spyglass--mirror-replace (beg old string &optional seconds)
   "Replace OLD characters at BEG with STRING, preserving reading positions.
-Diff text for at most 10 ms.  If the diff times out, keep positions at
-their relative offsets in the replacement, clamped to its end.
+Diff text for at most SECONDS, 10 ms by default.  If the diff times out, keep
+positions at their relative offsets in the replacement, clamped to its end.
 Properties are replaced separately, including on unchanged text."
   (let* ((len (length string))
          (same (and (= old len)
@@ -667,7 +724,8 @@ Properties are replaced separately, including on unchanged text."
         (cond
          ((zerop old) (goto-char beg) (insert string))
          ((zerop len) (delete-region beg (+ beg old)))
-         (t (setq preserved (replace-region-contents beg (+ beg old) (lambda () string) 0.01))))))
+         (t (setq preserved (replace-region-contents beg (+ beg old) (lambda () string)
+                                                        (or seconds 0.01)))))))
     (unless preserved
       (cl-labels ((mapped (pos)
                     (cond ((< pos beg) pos)
@@ -847,7 +905,9 @@ nil to determine it now."
   "Note that the mirror HEADER names on CONNECTION resumed."
   (when-let* ((mirror (spyglass--mirror-for connection header)))
     (spyglass--mirror-stat mirror :resumes)
-    (spyglass--mirror-set-state mirror 'live)))
+    ;; The rest of a snapshot cut short follows.
+    (unless (gethash mirror spyglass--mirror-snapshots)
+      (spyglass--mirror-set-state mirror 'live))))
 
 (defun spyglass--mirror-error (connection header _payload)
   "Report the error HEADER tells about a mirror of CONNECTION."

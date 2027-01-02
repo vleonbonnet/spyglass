@@ -97,7 +97,7 @@ The handshake: both ends send =hello= at once; the server checks the token with 
 
 An update holds:
 
-- =seq=: its number, one more than the last; =reset= with an =epoch= for a snapshot, which empties the mirror first.
+- =seq=: its number, one more than the last; =reset= with an =epoch= for a snapshot, which starts from an empty text.
 - =ops=: replacements =[BEG OLD LEN RUNS]=, applied in order: OLD characters at BEG become the next LEN characters of the payload, with RUNS, a flat vector of lengths and style identifiers (0: no property).
 - =sd=: new styles, =[ID PLIST]=, property lists the viewer sanitizes once and keeps; =sr= forgets all styles first. =fd=: attributes of the faces the styles name, for viewers lacking them.
 - =ov=: overlays set, =[ID BEG END STYLE]=; =od=: overlays deleted.
@@ -286,7 +286,9 @@ The terminal's size travels in =meta= (=gs=) for viewers' header lines. Sizes ar
 
 An application sharing with some of its peers, as drover shares a session's terminal with the host that opened it, gives =spyglass-share= a predicate of connections, =:peers=: the lists of shares (=shares=, =list=) are made per connection, and =open= from a connection it refuses answers =closed= with =no such share=, as for a share that does not exist. =:read-only= may be a predicate of connections too: input from the viewers it accepts is refused, and the =in= of =meta= is told per subscription, so that each mirror knows whether it may type. Sharing again with another predicate closes the subscriptions of the viewers it no longer accepts (=unshared=). A share may also have its own =:size-policy=. These options live beside the share's slots, in a table keyed by share, so that shares made by an older spyglass, loaded before, keep working. Nothing of it is on the wire: a viewer of any version opens such shares.
 
-A mirror that closed, its connection gone for good, may be opened anew in its buffer (=spyglass-open= with =:buffer=), emptied first, so that the windows showing it show the new mirror; =:title= names it in its header line.
+A mirror that closed, its connection gone for good, may be opened anew in its buffer (=spyglass-open= with =:buffer=), so that the windows showing it show the new mirror; =:title= names it in its header line.
+
+A mirror never goes blank while its owner is away. Opened anew, it goes on showing what it had, with its overlays, cursor and description (=spyglass--mirror-take-over=). A snapshot for a mirror showing a text gathers in a buffer of its own, and the mirror is =live= again, its text replaced, once the snapshot is whole. It used to be emptied at once: when a busy owner's remote layer restarted, its eight terminals were blank on the viewer until it sent them again. Only what differs is replaced, within =spyglass--mirror-snapshot-diff-time=, so that points and windows stay at the text being read; the lines a terminal dropped at the limit of its scrollback go first, found by what the snapshot starts with. The viewer knows the last frame by its =pt=: an owner sends its cursor once the viewer has all its text, and again under a new epoch. No message was added, so this works with owners of older versions too.
 
 * Input
 
